@@ -51,11 +51,16 @@ final class OPCACHE_GUARD_GitHub_Updater {
 	 */
 	private ?array $last_error = null;
 
+	/** Cron hook of the background refresh. */
+	public const CRON = 'opcache_guard_updater_refresh';
+
 	public function register_hooks(): void {
 		add_filter( 'pre_set_site_transient_update_plugins', [ $this, 'inject_update' ] );
 		add_filter( 'plugins_api',                           [ $this, 'plugin_info' ], 10, 3 );
 		add_filter( 'upgrader_source_selection',             [ $this, 'rename_source' ], 10, 4 );
 		add_action( 'upgrader_process_complete',             [ $this, 'after_upgrade' ], 10, 2 );
+		add_action( 'init',                                  [ $this, 'schedule_cron' ] );
+		add_action( self::CRON,                              [ $this, 'cron_refresh' ] );
 		add_action( 'load-plugins.php',                      [ $this, 'maybe_force_check' ] );
 		add_action( 'admin_notices',                         [ $this, 'admin_notices' ] );
 		add_filter( 'plugin_action_links_' . self::basename(), [ $this, 'action_links' ] );
@@ -203,10 +208,17 @@ final class OPCACHE_GUARD_GitHub_Updater {
 		// left by an earlier run disappears on this one.
 		$this->purge_installed_entry( $transient, $basename, $installed );
 
-		$release = $this->get_release();
+		// A page load never waits for GitHub. The release data is read from the
+		// cache; when it is missing or stale the refresh is scheduled instead, and
+		// the plugins list is answered without this plugin's entry for now.
+		$release = self::$force ? $this->get_release() : $this->cached_release();
+
 		if ( $release === null ) {
+			$this->schedule_refresh( 60 );
+
 			return $transient;
 		}
+
 
 		// Newer than the running code (constant) and than the files on
 		// disk (header), otherwise there is nothing to install.
@@ -798,6 +810,15 @@ final class OPCACHE_GUARD_GitHub_Updater {
 	}
 
 	/**
+	 * Keeps the twice-daily refresh alive without acting on page loads.
+	 */
+	public function schedule_cron(): void {
+		if ( ! wp_next_scheduled( self::CRON ) ) {
+			wp_schedule_event( time() + HOUR_IN_SECONDS, 'twicedaily', self::CRON );
+		}
+	}
+
+	/**
 	 * Handles the Check for updates click on plugins.php.
 	 */
 	public function maybe_force_check(): void {
@@ -841,6 +862,52 @@ final class OPCACHE_GUARD_GitHub_Updater {
 	/* ============================================================
 	 *  GitHub API
 	 * ============================================================ */
+
+	/**
+	 * The cached release data only; never touches the network.
+	 *
+	 * @return array|null
+	 */
+	private function cached_release(): ?array {
+		$cached = get_transient( self::TRANSIENT );
+
+		if ( is_array( $cached ) && isset( $cached['version'], $cached['package'] ) ) {
+			return $cached;
+		}
+
+		return null;
+	}
+
+	/**
+	 * Schedules the background refresh once.
+	 *
+	 * @param int $delay Seconds from now.
+	 */
+	private function schedule_refresh( int $delay = 0 ): void {
+		if ( wp_next_scheduled( self::CRON ) ) {
+			return;
+		}
+
+		wp_schedule_single_event( time() + max( 0, $delay ), self::CRON );
+	}
+
+	/**
+	 * The cron run: forgets the cached answer and asks GitHub again.
+	 */
+	public function cron_refresh(): void {
+		self::$force = true;
+
+		delete_transient( self::TRANSIENT );
+		delete_transient( self::ERROR_TRANSIENT );
+
+		$this->get_release();
+
+		// Core rebuilds the plugins transient from the fresh cache when the
+		// admin next asks for it; dropping it here makes that happen.
+		delete_site_transient( 'update_plugins' );
+		delete_site_transient( 'update_themes' );
+		self::$force = false;
+	}
 
 	/**
 	 * Latest version data (6 hour cache, 15 minute error cache).
